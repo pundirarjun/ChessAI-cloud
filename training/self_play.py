@@ -1,8 +1,7 @@
 """GPU-first AlphaZero-style self-play.
 
-The training self-play path uses the tensorized GPU chess engine and GPU MCTS
-when the model is on CUDA.  A small legacy CPU fallback is retained for local
-CPU use and for tools that still rely on python-chess.
+The training self-play path requires CUDA and uses the tensorized GPU chess
+engine with batched neural-network inference.
 """
 
 from __future__ import annotations
@@ -661,32 +660,10 @@ def play_games(
     c_puct=1.5,
     seed=0,
 ):
-    """Run GPU-native self-play when the model is CUDA; otherwise use legacy path."""
-    if next(model.parameters()).device.type == "cuda":
-        return _play_games_gpu(
-            model=model,
-            num_games=num_games,
-            num_simulations=num_simulations,
-            max_moves=max_moves,
-            temperature=temperature,
-            temperature_moves=temperature_moves,
-            late_temperature=late_temperature,
-            dirichlet_alpha=dirichlet_alpha,
-            dirichlet_epsilon=dirichlet_epsilon,
-            batch_size=batch_size,
-            engine=engine,
-            c_puct=c_puct,
-            seed=seed,
-        )
-    if engine != "python_gpu_reference":
-        raise NotImplementedError(
-            f"MCTS engine {engine!r} requires a CUDA model; "
-            "the CPU fallback only supports python_gpu_reference."
-        )
-
-    # CPU fallback imports are lazy so CUDA runs never import python-chess.
-    from training.self_play_legacy import play_games as legacy_play_games
-    return legacy_play_games(
+    """Run batched self-play on CUDA."""
+    if next(model.parameters()).device.type != "cuda":
+        raise RuntimeError("Self-play requires a CUDA model in this project.")
+    return _play_games_gpu(
         model=model,
         num_games=num_games,
         num_simulations=num_simulations,
@@ -697,6 +674,9 @@ def play_games(
         dirichlet_alpha=dirichlet_alpha,
         dirichlet_epsilon=dirichlet_epsilon,
         batch_size=batch_size,
+        engine=engine,
+        c_puct=c_puct,
+        seed=seed,
     )
 
 

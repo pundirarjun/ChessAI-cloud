@@ -74,8 +74,21 @@ class CppMctsAdapter:
                     logits, values = self.model(x)
             else:
                 logits, values = self.model(x)
-        logits_np = logits.float().reshape(n, 4544).cpu().numpy()
-        values_np = values.float().reshape(n).cpu().numpy()
+        # Autocast logits are already fp16. Transfer that compact representation
+        # and widen on CPU because the C++ search callback consumes float32.
+        transfer_dtype = torch.float16 if self.device.type == "cuda" else logits.dtype
+        logits_np = (
+            logits.reshape(n, 4544)
+            .to(device="cpu", dtype=transfer_dtype)
+            .numpy()
+            .astype(np.float32)
+        )
+        values_np = (
+            values.reshape(n)
+            .to(device="cpu", dtype=transfer_dtype)
+            .numpy()
+            .astype(np.float32)
+        )
         return logits_np, values_np
 
     # ------------------------------------------------------------------

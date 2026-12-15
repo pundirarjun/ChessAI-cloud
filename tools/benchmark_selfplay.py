@@ -249,6 +249,10 @@ def main() -> None:
     parser.add_argument("--search-games", type=int, default=8,
                         help="root positions in the search microbenchmark")
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--batch-sizes", default=None,
+        help="comma-separated search batch sizes to compare (default: --batch-size)",
+    )
     parser.add_argument("--selfplay", action="store_true",
                         help="also run the full self-play games/hour gate")
     parser.add_argument("--selfplay-games", type=int, default=8)
@@ -280,18 +284,27 @@ def main() -> None:
     report: dict = {"engine": args.engine, "gpu": torch.cuda.get_device_name(0)}
 
     # Warmup (JIT/cuDNN/allocator) before timing.
+    batch_sizes = (
+        [int(size) for size in args.batch_sizes.split(",") if size.strip()]
+        if args.batch_sizes
+        else [args.batch_size]
+    )
+    if not batch_sizes or any(size <= 0 for size in batch_sizes):
+        raise SystemExit("batch sizes must be positive integers")
     benchmark_search(args.engine, model, device, sims=10,
-                     games=2, batch_size=4)
+                     games=2, batch_size=batch_sizes[0])
 
     search_results = []
     for sims in [int(s) for s in args.sims.split(",") if s.strip()]:
         print(f"-- search benchmark: {sims} sims ...", flush=True)
-        result = benchmark_search(
-            args.engine, model, device, sims=sims,
-            games=args.search_games, batch_size=args.batch_size,
-        )
-        search_results.append(result)
-        print(json.dumps(result), flush=True)
+        for batch_size in batch_sizes:
+            result = benchmark_search(
+                args.engine, model, device, sims=sims,
+                games=args.search_games, batch_size=batch_size,
+            )
+            result["batch_size"] = batch_size
+            search_results.append(result)
+            print(json.dumps(result), flush=True)
     report["search"] = search_results
 
     if args.selfplay:

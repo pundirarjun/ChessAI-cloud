@@ -23,7 +23,6 @@ class MCTSConfig:
     simulations: int = 400
     batch_size: int = 32
     c_puct: float = 1.5
-    max_tree_nodes: int | None = None
     engine: str = "python_gpu_reference"
 
 
@@ -36,7 +35,6 @@ class SelfPlayConfig:
     late_temperature: float = 0.0
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
-    workers_per_gpu: int = 1
 
 
 @dataclass(frozen=True)
@@ -52,7 +50,6 @@ class TrainingConfig:
     gradient_clip_norm: float = 1.0
     mixed_precision: bool = True
     channels_last: bool = True
-    scheduler: str = "none"
 
 
 @dataclass(frozen=True)
@@ -65,16 +62,13 @@ class EvaluationConfig:
     confidence_level: float = 0.95
     min_completed_games: int = 32
     promotion_score: float = 0.55
-    include_truncations: bool = False
 
 
 @dataclass(frozen=True)
 class StorageConfig:
     run_root: str = "runs/clean_az"
     replay_capacity: int = 150_000
-    checkpoint_frequency: int = 1
     iteration_checkpoint_retention: int = 5
-    replay_retention: int = 1
 
 
 @dataclass(frozen=True)
@@ -157,14 +151,27 @@ class RunConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "RunConfig":
+        # These settings were never applied by the trainer. Ignore them when
+        # loading old run manifests so retiring them does not break resume.
+        retired = {
+            "mcts": ("max_tree_nodes",),
+            "self_play": ("workers_per_gpu",),
+            "training": ("scheduler",),
+            "evaluation": ("include_truncations",),
+            "storage": ("checkpoint_frequency", "replay_retention"),
+        }
+        sections = {name: dict(raw.get(name, {})) for name in retired}
+        for section, names in retired.items():
+            for name in names:
+                sections[section].pop(name, None)
         config = cls(
             run_name=raw.get("run_name", cls.run_name),
             architecture=ArchitectureConfig(**raw.get("architecture", {})),
-            mcts=MCTSConfig(**raw.get("mcts", {})),
-            self_play=SelfPlayConfig(**raw.get("self_play", {})),
-            training=TrainingConfig(**raw.get("training", {})),
-            evaluation=EvaluationConfig(**raw.get("evaluation", {})),
-            storage=StorageConfig(**raw.get("storage", {})),
+            mcts=MCTSConfig(**sections["mcts"]),
+            self_play=SelfPlayConfig(**sections["self_play"]),
+            training=TrainingConfig(**sections["training"]),
+            evaluation=EvaluationConfig(**sections["evaluation"]),
+            storage=StorageConfig(**sections["storage"]),
             runtime=RuntimeConfig(**raw.get("runtime", {})),
         )
         config.validate()

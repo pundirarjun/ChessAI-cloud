@@ -78,6 +78,14 @@ def _evaluate_local(
     print(f"[EVAL] Candidate (iter={cand_iter}, step={cand_step}) vs Best (iter={best_iter}, step={best_step}) — {len(list(game_indices))} games @ {config.evaluation.simulations} sims", flush=True)
     best.eval()
     candidate.eval()
+    if device.type == "cuda":
+        return _play_many(
+            candidate=candidate,
+            best=best,
+            config=config,
+            game_ids=list(game_indices),
+            device=device,
+        )
     games = []
     for game_id in game_indices:
         game = _play_one(
@@ -94,6 +102,158 @@ def _evaluate_local(
             flush=True,
         )
     return games
+
+
+def _play_many(
+    *,
+    candidate: torch.nn.Module,
+    best: torch.nn.Module,
+    config: RunConfig,
+    game_ids: list[int],
+    device: torch.device,
+) -> list[EvaluationGame]:
+    """Evaluate a shard of games together so each GPU sees larger batches."""
+    if not game_ids:
+        return []
+    count = len(game_ids)
+    states = GPUChess(device, count)
+    candidate_white = torch.tensor(
+        [game_id % 2 == 0 for game_id in game_ids], dtype=torch.bool, device=device
+    )
+    active = torch.ones(count, dtype=torch.bool, device=device)
+    history = torch.empty(
+        (count, config.evaluation.max_moves + 1), dtype=torch.int64, device=device
+    )
+    white_results: list[int | None] = [None] * count
+    terminations: list[str | None] = [None] * count
+    seed_base = config.runtime.seed + 1_000_000 + min(game_ids)
+    torch.manual_seed(seed_base)
+    torch.cuda.manual_seed_all(seed_base)
+    searches = {
+        "candidate": _make_search(candidate, config, device, seed_base),
+        "best": _make_search(best, config, device, seed_base + 1),
+    }
+
+    for move in range(config.evaluation.max_moves):
+        active_idx = torch.nonzero(active, as_tuple=False).flatten()
+        if active_idx.numel() == 0:
+            break
+        active_states = states.select(active_idx)
+        keys = active_states.state_hash()
+        history[active_idx, move] = keys
+        repeated = (
+            (history[active_idx, : move + 1] == keys[:, None]).sum(dim=1) >= 3
+        )
+        repeated_rows = torch.nonzero(repeated, as_tuple=False).flatten()
+        if repeated_rows.numel():
+            repeated_games = active_idx[repeated_rows].cpu().tolist()
+            for index in repeated_games:
+                white_results[index] = 0
+                terminations[index] = "THREEFOLD_REPETITION"
+            active[active_idx[repeated_rows]] = False
+
+        active_idx = torch.nonzero(active, as_tuple=False).flatten()
+        if active_idx.numel() == 0:
+            break
+        active_states = states.select(active_idx)
+        terminal, terminal_value = active_states.terminal_info()
+        insufficient = active_states.insufficient_material()
+        fifty = active_states.halfmove_clock >= 100
+        checkmate = terminal & (terminal_value < 0)
+        stalemate = terminal & ~checkmate & ~fifty
+        finished = terminal | insufficient
+        finished_rows = torch.nonzero(finished, as_tuple=False).flatten()
+        if finished_rows.numel():
+            finished_games = active_idx[finished_rows].cpu().tolist()
+            for row, index in zip(finished_rows.cpu().tolist(), finished_games):
+                if bool(checkmate[row].item()):
+                    white_results[index] = 1 if bool(active_states.turn[row].item()) else -1
+                    terminations[index] = "CHECKMATE"
+                elif bool(fifty[row].item()):
+                    white_results[index] = 0
+                    terminations[index] = "FIFTY_MOVE"
+                elif bool(insufficient[row].item()):
+                    white_results[index] = 0
+                    terminations[index] = "INSUFFICIENT_MATERIAL"
+                elif bool(stalemate[row].item()):
+                    white_results[index] = 0
+                    terminations[index] = "STALEMATE"
+                else:
+                    white_results[index] = 0
+                    terminations[index] = "UNKNOWN"
+            active[active_idx[finished_rows]] = False
+
+        white_to_move = ~states.turn
+        candidate_rows = torch.nonzero(
+            active & (white_to_move == candidate_white), as_tuple=False
+        ).flatten()
+        best_rows = torch.nonzero(
+            active & (white_to_move != candidate_white), as_tuple=False
+        ).flatten()
+        temperature = (
+            config.evaluation.temperature
+            if move < config.evaluation.temperature_moves
+            else 0.0
+        )
+        for key, indices in (("candidate", candidate_rows), ("best", best_rows)):
+            if indices.numel() == 0:
+                continue
+            search = searches[key]
+            search.search(
+                states.select(indices),
+                num_simulations=config.evaluation.simulations,
+                batch_size=config.mcts.batch_size,
+                repetition_history=history[indices, : move + 1],
+            )
+            next_states = search.advance(search.select_actions(temperature))
+            states.pieces[indices] = next_states.pieces
+            states.turn[indices] = next_states.turn
+            states.castling[indices] = next_states.castling
+            states.ep_square[indices] = next_states.ep_square
+            states.halfmove_clock[indices] = next_states.halfmove_clock
+            states.fullmove_number[indices] = next_states.fullmove_number
+
+    # Inspect the final allowed move before calling a game truncated.
+    active_idx = torch.nonzero(active, as_tuple=False).flatten()
+    if active_idx.numel():
+        keys = states.select(active_idx).state_hash()
+        history[active_idx, config.evaluation.max_moves] = keys
+        repeated = (
+            (history[active_idx, : config.evaluation.max_moves + 1] == keys[:, None])
+            .sum(dim=1)
+            >= 3
+        )
+        for row, index in enumerate(active_idx.cpu().tolist()):
+            if bool(repeated[row].item()):
+                white_results[index] = 0
+                terminations[index] = "THREEFOLD_REPETITION"
+            else:
+                terminal = _terminal_result(states.select(active_idx[row : row + 1]))
+                if terminal is None:
+                    terminations[index] = "MAX_MOVES"
+                else:
+                    white_results[index], terminations[index] = terminal
+
+    return [
+        EvaluationGame(
+            game_id=game_id,
+            candidate_color="white" if game_id % 2 == 0 else "black",
+            result_for_candidate=(
+                None
+                if white_results[index] is None
+                else int(
+                    white_results[index]
+                    if game_id % 2 == 0
+                    else -white_results[index]
+                )
+            ),
+            termination=terminations[index] or "UNKNOWN",
+            seed=config.runtime.seed + 1_000_000 + game_id,
+            simulations=config.evaluation.simulations,
+            temperature=config.evaluation.temperature,
+        )
+        for index, game_id in enumerate(game_ids)
+    ]
 
 
 def _play_one(
@@ -140,7 +300,17 @@ def _play_one(
         )
         state = search.advance(action)
     else:
-        white_result, termination = None, "MAX_MOVES"
+        # The final move may itself finish the game; the loop's normal
+        # terminal check runs before moves, so inspect that resulting state.
+        state_key = int(state.state_hash()[0].item())
+        repetitions[state_key] = repetitions.get(state_key, 0) + 1
+        terminal = _terminal_result(state)
+        if repetitions[state_key] >= 3:
+            white_result, termination = 0, "THREEFOLD_REPETITION"
+        elif terminal is not None:
+            white_result, termination = terminal
+        else:
+            white_result, termination = None, "MAX_MOVES"
     candidate_result = (
         None if white_result is None
         else int(white_result if candidate_is_white else -white_result)

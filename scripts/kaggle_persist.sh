@@ -3,25 +3,26 @@ set -euo pipefail
 
 # Persist the clean AlphaZero run state (manifest, checkpoints, replay,
 # run_state) to a Kaggle Dataset so training progress survives session
-# death.  The Kaggle working directory is wiped when a session stops, so
-# every saved iteration is uploaded here and re-downloaded on the next
-# session.
+# death. The next session restores the attached dataset from /kaggle/input.
 #
 # Upload layout: the run dir is packed into a single run_state.zip (the
 # kaggle CLI's default dir-mode skips subdirectories, and per-directory
 # archives have inconsistent layouts), uploaded next to the required
 # dataset-metadata.json.  Restore reverses that exact layout.
 #
-# Usage: kaggle_persist.sh restore|save [project_root]
+# Usage: kaggle_persist.sh restore|save [project_root] [config]
 #
 # Enabled automatically inside Kaggle notebooks (detected via /kaggle/input
 # or KAGGLE_KERNEL_RUN_TYPE); credentials come from KAGGLE_USERNAME/KAGGLE_KEY,
 # ~/.kaggle/kaggle.json, or Kaggle notebook secrets (scripts/kaggle_creds.sh).
 #   KAGGLE_DATASET_SLUG  override the default "$KAGGLE_USERNAME/chessai-clean-az-run"
+#   KAGGLE_RUN_STATE_INPUT  exact mounted /kaggle/input/.../run_state.zip path
 #   PERSIST=0            disable entirely
+#   START_FRESH=1        explicitly allow a new run if no input snapshot exists
 
 ACTION="${1:-}"
 PROJECT_ROOT="${2:-/kaggle/working/ChessAI-cloud}"
+CONFIG="${3:-$PROJECT_ROOT/configs/clean_az.json}"
 case "$ACTION" in
   restore|save) ;;
   *) echo "usage: $0 restore|save [project_root]" >&2; exit 2 ;;
@@ -40,14 +41,15 @@ cd "$PROJECT_ROOT"
 # Credentials: env vars, ~/.kaggle/kaggle.json, or Kaggle notebook secrets.
 source scripts/kaggle_creds.sh
 if ! kaggle_resolve_credentials; then
-  echo "[persist] no credentials (env, kaggle.json, or Kaggle secrets); skipping $ACTION"
-  exit 0
+  echo "[persist] Kaggle credentials are required to save and resume run state." >&2
+  exit 1
 fi
 
-SLUG="${KAGGLE_DATASET_SLUG:-$KAGGLE_USERNAME/chessai-clean-az-run}"
+SLUG="${KAGGLE_DATASET_SLUG:-${KAGGLE_USERNAME:-arjunthakur9999}/chessai-clean-az-run}"
+DATASET_NAME="${SLUG##*/}"
 command -v kaggle >/dev/null 2>&1 || python -m pip install --quiet kaggle
 
-RUN_DIR="$(python -c "import sys; from az.config import RunConfig; print(RunConfig.load_json(sys.argv[1]).root.as_posix())" "$PROJECT_ROOT/configs/clean_az.json")"
+RUN_DIR="$(python -c "import sys; from az.config import RunConfig; print(RunConfig.load_json(sys.argv[1]).root.as_posix())" "$CONFIG")"
 
 CLEANUP_DIRS=()
 cleanup() {
@@ -69,57 +71,75 @@ restore_run() {
     echo "[persist] local run state already present; keeping it (dataset untouched)"
     return 0
   fi
-  # Session start has ~19 GB free; the download plus unpacked run dir must
-  # both fit (checked precisely after download, before unpacking).
-  local kb
-  kb="$(free_kb)"
-  if [ "$kb" -lt $((12 * 1024 * 1024)) ]; then
-    echo "[persist] only $((kb / 1024 / 1024)) GB free (<12 GB); skipping restore"
-    return 0
-  fi
   local tmp
   tmp="$(mktemp -d)"
   CLEANUP_DIRS+=("$tmp")
-  if ! kaggle datasets download "$SLUG" -p "$tmp" >/dev/null 2>&1; then
-    echo "[persist] no dataset '$SLUG' yet (first run?); skipping restore"
-    return 0
+  local archive="${KAGGLE_RUN_STATE_INPUT:-}"
+  if [ -z "$archive" ]; then
+    for candidate in \
+      "/kaggle/input/$DATASET_NAME/run_state.zip" \
+      "/kaggle/input/datasets/${SLUG%/*}/$DATASET_NAME/run_state.zip"; do
+      if [ -f "$candidate" ]; then archive="$candidate"; break; fi
+    done
+    if [ -z "$archive" ] && [ -d /kaggle/input ]; then
+      archive="$(find /kaggle/input -type f -path "*/$DATASET_NAME/run_state.zip" -print -quit)"
+    fi
   fi
-  local outer
-  outer="$(find "$tmp" -name '*.zip' | head -1)"
-  if [ -z "$outer" ]; then
-    echo "[persist] dataset '$SLUG' download contained no archive; skipping restore"
-    return 0
+  if [ -n "$archive" ] && [ ! -f "$archive" ]; then
+    echo "[persist] KAGGLE_RUN_STATE_INPUT does not exist: $archive" >&2
+    return 1
   fi
-  mkdir -p "$tmp/dl"
-  unzip -q -o "$outer" -d "$tmp/dl"
-  if [ ! -f "$tmp/dl/run_state.zip" ]; then
-    echo "[persist] dataset '$SLUG' has no run_state.zip; skipping restore"
-    return 0
+  if [ -n "$archive" ] && [ -f "$archive" ]; then
+    echo "[persist] restoring from attached input dataset: $archive"
+  else
+    if [ "${START_FRESH:-0}" = "1" ]; then
+      echo "[persist] no attached run-state archive found; START_FRESH=1 allows a new run"
+      return 0
+    fi
+    echo "[persist] cannot find the saved run in /kaggle/input; attach '$SLUG' or set START_FRESH=1 only for an intentional first run." >&2
+    return 1
   fi
   # Unpack guard: extracting run_state.zip needs its full unpacked size.
   local need_bytes unpack_kb
-  need_bytes="$(python -c 'import sys, zipfile; print(sum(i.file_size for i in zipfile.ZipFile(sys.argv[1]).infolist()))' "$(wpath "$tmp/dl/run_state.zip")")"
-  unpack_kb=$((need_bytes / 1024 + 524288))
+  need_bytes="$(python -c 'import sys, zipfile; print(sum(i.file_size for i in zipfile.ZipFile(sys.argv[1]).infolist()))' "$(wpath "$archive")")"
+  # Keep room for both the temporary extraction and the final run-dir copy.
+  unpack_kb=$((2 * need_bytes / 1024 + 524288))
   kb="$(free_kb)"
   if [ "$kb" -lt "$unpack_kb" ]; then
-    echo "[persist] only $((kb / 1024 / 1024)) GB free, need ~$((unpack_kb / 1024 / 1024)) GB to unpack; skipping restore"
-    return 0
+    echo "[persist] only $((kb / 1024 / 1024)) GB free, need ~$((unpack_kb / 1024 / 1024)) GB to restore; refusing to start over." >&2
+    return 1
   fi
   mkdir -p "$tmp/run"
-  unzip -q -o "$tmp/dl/run_state.zip" -d "$tmp/run"
+  unzip -q -o "$archive" -d "$tmp/run"
   if [ ! -f "$tmp/run/run_manifest.json" ] || [ ! -f "$tmp/run/run_state.json" ]; then
-    echo "[persist] dataset '$SLUG' has no recognizable run state; skipping restore"
-    return 0
+    echo "[persist] dataset '$SLUG' has no recognizable run state." >&2
+    return 1
   fi
   # Compare the stored run's config hash with the current config so a
   # config change never resurrects an incompatible run state silently.
-  local stored current
-  stored="$(sed -n 's/.*"config_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' "$tmp/run/run_manifest.json" | head -1)"
-  current="$(python -c "import hashlib, sys; from az.config import RunConfig; print(hashlib.sha256(RunConfig.load_json(sys.argv[1]).canonical_json().encode('utf-8')).hexdigest())" "$PROJECT_ROOT/configs/clean_az.json")"
-  if [ -z "$stored" ] || [ "$stored" != "$current" ]; then
-    echo "[persist] dataset state was created with a different config; skipping restore."
-    echo "[persist] for a fresh start delete the dataset version: https://www.kaggle.com/datasets/$SLUG"
-    return 0
+  local compatible
+  compatible="$(python - "$tmp/run/run_manifest.json" "$CONFIG" <<'PY'
+import json
+import hashlib
+import sys
+from az.config import RunConfig
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    manifest = json.load(handle)
+raw_configuration = manifest["configuration"]
+raw_hash = hashlib.sha256(
+    json.dumps(raw_configuration, sort_keys=True, separators=(",", ":")).encode("utf-8")
+).hexdigest()
+if raw_hash != manifest.get("config_sha256"):
+    raise SystemExit("run manifest configuration hash is invalid")
+saved = RunConfig.from_dict(raw_configuration)
+current = RunConfig.load_json(sys.argv[2])
+print(int(saved.canonical_json() == current.canonical_json()))
+PY
+)"
+  if [ "$compatible" != "1" ]; then
+    echo "[persist] dataset state was created with a different config; refusing to start a new run silently." >&2
+    return 1
   fi
   mkdir -p "$RUN_DIR"
   cp -a "$tmp/run/." "$RUN_DIR/"
@@ -141,7 +161,7 @@ save_run() {
   kb="$(free_kb)"
   if [ "$kb" -lt "$need_kb" ]; then
     echo "[persist] WARN: $((kb / 1024 / 1024)) GB free, need ~$((need_kb / 1024 / 1024)) GB to package; skipping save"
-    return 0
+    return 1
   fi
   echo "[persist] packaging run state: $((run_bytes / 1024 / 1024)) MB, $((kb / 1024 / 1024)) GB free"
   upload_dir="$(mktemp -d)"
@@ -153,7 +173,8 @@ import sys
 import zipfile
 
 root, out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+# Store artifacts without a CPU-heavy compression pass during snapshots.
+with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
     for dirpath, dirnames, filenames in os.walk(root):
         for name in filenames:
             path = os.path.join(dirpath, name)
@@ -169,7 +190,7 @@ PY
   else
     # NOTE: `datasets create` has no -m flag in any kaggle release; the
     # initial message lives in dataset-metadata.json only.
-    kaggle datasets create -p "$upload_dir" --public
+    kaggle datasets create -p "$upload_dir"
   fi
   echo "[persist] saved run state (iteration $iter) to https://www.kaggle.com/datasets/$SLUG"
 }

@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 
 import torch
@@ -114,6 +115,7 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
     """Run a complete iteration without ever loading legacy artifacts."""
 
     root = config.root
+    iteration_started = time.perf_counter()
     manifest = load_manifest(root)
     state = _read_state(root)
     iteration = int(state["iteration"]) + 1
@@ -135,6 +137,7 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
     replay = CleanReplayBuffer.load(root, manifest)
     dist = replay.iteration_distribution()
     print(f"[ITER {iteration}] Loaded REPLAY: {len(replay)} samples, iterations={dict(dist)}", flush=True)
+    selfplay_started = time.perf_counter()
     self_play = generate_self_play(
         config=config,
         model=best_model,
@@ -142,6 +145,7 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
         replay=replay,
         iteration=iteration,
     )
+    selfplay_seconds = time.perf_counter() - selfplay_started
     print(f"[ITER {iteration}] Self-play: {self_play.completed_games}/{config.self_play.num_games} games, {self_play.samples_added} new samples", flush=True)
     replay.save(root)
     replay_size = len(replay)
@@ -154,12 +158,19 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
     # each torch.load the full buffer; otherwise peak RAM triples and the
     # OOM killer fires (observed at ~133k samples on Kaggle's 29GB box).
     del replay
+    del best_model, best_optimizer
     gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_ddp = device_count >= 2 and (config.runtime.num_gpus or 1) >= 2
     print(f"[ITER {iteration}] Launching candidate training (DDP: {use_ddp and '2 GPUs' or '1 GPU'})...", flush=True)
+    training_started = time.perf_counter()
     _launch_distributed_training(config, entry_script)
+    training_seconds = time.perf_counter() - training_started
+    evaluation_started = time.perf_counter()
     games, decision = evaluate_candidate(root=root, config=config, manifest=manifest)
+    evaluation_seconds = time.perf_counter() - evaluation_started
 
     candidate = build_fresh_model(config.architecture, config.runtime, "cpu")
     candidate_optimizer = build_optimizer(candidate, config.training)
@@ -189,6 +200,11 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
     else:
         print(f"[ITER {iteration}] REJECTED: score={decision.score:.3f}, wilson_lb={decision.wilson_lower_bound:.3f}, games={decision.completed_games}", flush=True)
         best_iteration = int(state["best_iteration"])
+    phase_seconds = {
+        "self_play": selfplay_seconds,
+        "candidate_training": training_seconds,
+        "evaluation": evaluation_seconds,
+    }
     save_checkpoint(
         root=root,
         manifest=manifest,
@@ -201,6 +217,7 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
             "self_play": self_play.to_dict(),
             "evaluation_games": [asdict(game) for game in games],
             "promotion": decision.to_dict(),
+            "phase_seconds": phase_seconds,
         },
     )
     retention = config.storage.iteration_checkpoint_retention
@@ -215,6 +232,8 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
     }
     _write_state(root, new_state)
     replay = CleanReplayBuffer.load(root, manifest)
+    phase_seconds["total"] = time.perf_counter() - iteration_started
+    print(f"[ITER {iteration}] Phase times (seconds): {phase_seconds}", flush=True)
     print(f"[ITER {iteration}] Complete: best_iteration={best_iteration}, training_step={next_step}", flush=True)
     return {
         "iteration": iteration,
@@ -222,6 +241,7 @@ def run_iteration(config: RunConfig, *, entry_script: str | Path) -> dict:
         "replay": replay.validate(),
         "promotion": decision.to_dict(),
         "best_iteration": best_iteration,
+        "phase_seconds": phase_seconds,
     }
 
 

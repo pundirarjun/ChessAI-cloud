@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import importlib.util
+import hashlib
+import json
 import os
 
 import torch
@@ -39,9 +41,15 @@ def run_preflight(
         checks["configuration"] = f"fail: {error}"
     try:
         manifest = load_manifest(root)
-        if manifest.config_sha256 != __import__("hashlib").sha256(
-            config.canonical_json().encode("utf-8")
-        ).hexdigest():
+        manifest_config_hash = hashlib.sha256(
+            json.dumps(
+                manifest.configuration, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        ).hexdigest()
+        if manifest.config_sha256 != manifest_config_hash:
+            raise RuntimeError("run manifest configuration hash is invalid.")
+        saved_config = RunConfig.from_dict(manifest.configuration)
+        if saved_config.canonical_json() != config.canonical_json():
             raise RuntimeError("config does not match the run manifest.")
         checks["clean_manifest"] = "pass"
     except Exception as error:

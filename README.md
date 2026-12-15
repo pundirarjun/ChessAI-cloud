@@ -24,8 +24,8 @@ A clean-room AlphaZero implementation for chess, trained from scratch via self-p
 - 256 black promotions
 
 ### MCTS
-- **Python GPU:** batched tree search on GPU (`mcts/gpu_mcts.py`)
-- **C++ engine:** high-performance batched MCTS via pybind11 (`cpp/`, `mcts/cpp_mcts.py`)
+- **C++ engine:** batched tree search and chess rules run in compiled C++ on CPU; neural-network evaluation runs in batches on GPU (`cpp/`, `mcts/cpp_mcts.py`).
+- **GPU reference engine:** tensor-based search for comparison and debugging (`mcts/gpu_mcts.py`).
 - 400 simulations per move, c_puct = 1.5, Dirichlet noise (α=0.3, ε=0.25) at root
 
 ## Training Pipeline
@@ -42,11 +42,12 @@ A clean-room AlphaZero implementation for chess, trained from scratch via self-p
 Bootstrap the network on human games before self-play:
 ```bash
 export PRETRAIN_PGN_GLOB="/kaggle/input/datasets/pearsejim01/pgn-mentor-dataset/**/*.pgn"
-ITERATIONS=10 bash scripts/kaggle_clean_az.sh
+# Use START_FRESH only on the first-ever run; omit it when resuming.
+START_FRESH=1 ITERATIONS=10 PERSIST_EVERY_ITERATIONS=5 bash scripts/kaggle_clean_az.sh
 ```
 - Parses PGNs, trains on (state, played-move, game-result) for 3 epochs
 - Overwrites `best_model.pt` at iteration 0 with provenance-matched weights
-- Guard skips if iteration > 0 (runs only once across sessions)
+- A completion marker prevents repeating pretraining after a saved session restart
 
 ## Repository Layout
 
@@ -74,21 +75,17 @@ ITERATIONS=10 bash scripts/kaggle_clean_az.sh
 ├── mcts/
 │   ├── gpu_mcts.py              # Batched GPU MCTS
 │   ├── cpp_mcts.py              # C++ engine Python adapter
-│   ├── mcts.py, node.py, policy.py
 ├── cpp/                         # C++ MCTS engine (pybind11 + CMake)
 ├── training/
 │   ├── loss.py                  # alpha_zero_loss (policy CE + value MSE)
 │   ├── pretrain.py              # Supervised pretraining on PGNs
-│   └── replay_buffer.py, self_play.py
-├── evaluation/evaluate_models.py
+│   └── self_play.py
 ├── tools/
-│   ├── benchmark_selfplay.py    # Games/hour gate (≥50/hour @ 400 sims)
+│   ├── benchmark_selfplay.py    # Self-play throughput and batch-size benchmark
 │   ├── cpp_selfplay_smoke.py    # CUDA smoke + parity check
-│   └── upload_checkpoints.py    # Manual checkpoint export
 ├── scripts/
 │   ├── kaggle_clean_az.sh       # Full Kaggle orchestration
 │   ├── kaggle_persist.sh        # Whole run-dir save/restore via Kaggle Dataset
-│   ├── kaggle_upload_checkpoints.sh
 │   └── kaggle_creds.sh
 ├── tests/                       # Engine, MCTS, geometry, promotion tests
 └── tests_clean/                 # Provenance, gating, config, checkpoint tests
@@ -111,7 +108,7 @@ python -m pytest -q tests_clean tests
 # In a Kaggle GPU notebook (2× T4):
 !git clone https://github.com/pundirarjun/ChessAI-cloud.git
 %cd ChessAI-cloud
-ITERATIONS=10 bash scripts/kaggle_clean_az.sh
+START_FRESH=1 ITERATIONS=10 PERSIST_EVERY_ITERATIONS=5 bash scripts/kaggle_clean_az.sh
 ```
 
 ### CLI Commands
@@ -143,20 +140,25 @@ All hyperparameters live in `configs/clean_az.json`. Key settings:
 
 ## Kaggle Persistence
 
-Kaggle wipes `/kaggle/working` when a session stops. Two datasets persist state:
+Kaggle wipes `/kaggle/working` when a session stops. The training script saves the full run state to one Kaggle Dataset every 5 completed iterations by default (and at the end of each session batch). It restores from the dataset attached under `/kaggle/input`.
 
-- **`arjunthakur9999/chessai-clean-az-run`** — `run_state.zip` containing the entire run dir (config, manifest, state, replay, checkpoints). Restored automatically at session start; saved once after all iterations complete.
-- **`arjunthakur9999/checkpoints`** — `checkpoints.zip` with weights + provenance for direct download.
+- The default dataset is `<KAGGLE_USERNAME>/chessai-clean-az-run`; override it with `KAGGLE_DATASET_SLUG`.
+- Attach that dataset as an input in each new Kaggle session and use its latest version. Set `KAGGLE_RUN_STATE_INPUT` if its mounted archive is at a nonstandard path.
+- The archive contains the run manifest, iteration state, replay buffer, and retained checkpoints. The script creates a private dataset when it does not exist. Check the visibility of an existing dataset before uploading; a dataset created publicly in an earlier run does not become private automatically.
+- On the intentional first run only, set `START_FRESH=1`; later runs stop if the saved state cannot be restored instead of silently initializing a new model.
+- Use `PERSIST_EVERY_ITERATIONS=10` for less frequent saves. If a session stops between snapshots, up to 4 or 9 completed iterations may need to be repeated.
 
-Restore verifies the stored config hash matches the current config, so a config change never resurrects an incompatible run.
+Restore verifies the stored config hash matches the current config and stops on a mismatch instead of silently starting over. Kaggle API credentials are required to publish snapshots.
+
+`RUN_BENCHMARK=1` runs the self-play benchmark; `BENCHMARK_BATCH_SIZES=16,32,64` compares search batch sizes. Benchmarks are skipped by default so they do not delay each resumed session. `RUN_TESTS=1` runs the test suite.
 
 ## Tests
 
 ```bash
-python -m pytest -q tests_clean tests   # 87 passed, 2 skipped (C++ ext not built on Windows)
+python -m pytest -q tests_clean tests
 ```
 
-- `tests/` — engine geometry, promotions, castling, insufficient material, GPU chess, MCTS, C++ adapter
+- `tests/` — engine geometry, promotions, castling, insufficient material, GPU chess, C++ adapter
 - `tests_clean/` — config provenance, gating logic, replay/checkpoint integrity, evaluation schedule, network loss, reference contract
 
 ## Requirements

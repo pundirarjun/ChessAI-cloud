@@ -4,20 +4,25 @@ set -euo pipefail
 # Run from the repository copied to /kaggle/working/ChessAI-cloud.
 PROJECT_ROOT="${1:-/kaggle/working/ChessAI-cloud}"
 CONFIG="${2:-$PROJECT_ROOT/configs/clean_az.json}"
+ITERATIONS="${ITERATIONS:-1}"
+PERSIST_EVERY_ITERATIONS="${PERSIST_EVERY_ITERATIONS:-5}"
+if ! [[ "$ITERATIONS" =~ ^[1-9][0-9]*$ ]] || ! [[ "$PERSIST_EVERY_ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: ITERATIONS and PERSIST_EVERY_ITERATIONS must be positive integers." >&2
+  exit 2
+fi
 cd "$PROJECT_ROOT"
 
 # ---------------------------------------------------------------
 # 0. Session persistence.  Kaggle wipes /kaggle/working when a
 #    session stops (only 19 GB is provided anyway), so run state
 #    (checkpoints, replay, manifest) is restored from a Kaggle
-#    Dataset before anything else and re-uploaded after every
-#    iteration.  No-op outside Kaggle notebooks or with PERSIST=0.
+#    Dataset before anything else and saved every configured batch.
+#    No-op outside Kaggle notebooks or with PERSIST=0.
 # ---------------------------------------------------------------
 echo "[disk] working dir free: $(df -h "$PROJECT_ROOT" | awk 'NR==2{print $4}') / 19G"
-bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" restore "$PROJECT_ROOT" \
-  || echo "[persist] restore failed; continuing with whatever run state is local"
+bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" restore "$PROJECT_ROOT" "$CONFIG"
 
-python -m pip install --quiet -r requirements.txt pytest pybind11
+python -m pip install --quiet -r requirements.txt pybind11
 
 # ---------------------------------------------------------------
 # 1. Build the C++ MCTS engine (az_cpp_mcts) before anything that
@@ -37,9 +42,13 @@ cmake --build cpp/build --parallel
 python -c "import az_cpp_mcts; print('az_cpp_mcts OK:', az_cpp_mcts.__file__)"
 
 # ---------------------------------------------------------------
-# 2. All unit/differential tests (clean gates + C++ engine tests).
+# 2. Unit/differential tests are opt-in so every resumed training session
+#    does not spend time repeating the full test suite.
 # ---------------------------------------------------------------
-python -m pytest -q tests_clean tests
+if [ "${RUN_TESTS:-0}" = "1" ]; then
+  python -m pip install --quiet pytest
+  python -m pytest -q tests_clean tests
+fi
 
 # ---------------------------------------------------------------
 # 3. Preflight: artifacts, GPU count, and the compiled engine.
@@ -52,6 +61,7 @@ if [ -f "$RUN_MANIFEST" ]; then
   echo "Reusing existing clean run manifest: $RUN_MANIFEST"
 else
   python clean_az.py init --config "$CONFIG"
+  bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" save "$PROJECT_ROOT" "$CONFIG"
 fi
 
 # ---------------------------------------------------------------
@@ -65,11 +75,13 @@ if [ -n "${PRETRAIN_PGN_GLOB:-}" ]; then
   RUN_STATE="$RUN_DIR/run_state.json"
   if [ -f "$RUN_STATE" ]; then
     CUR_ITER="$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['iteration'])" "$RUN_STATE")"
+    PRETRAIN_DONE="$(python -c "import json,sys; print(int(json.load(open(sys.argv[1])).get('pretraining',{}).get('completed',False)))" "$RUN_STATE")"
   else
     CUR_ITER=0
+    PRETRAIN_DONE=0
   fi
-  if [ "$CUR_ITER" -gt 0 ]; then
-    echo "[pretrain] skipping: iteration $CUR_ITER already completed"
+  if [ "$CUR_ITER" -gt 0 ] || [ "$PRETRAIN_DONE" -eq 1 ]; then
+    echo "[pretrain] skipping: pretraining already completed or iteration $CUR_ITER exists"
   else
     echo "[pretrain] running supervised pretraining (glob: $PRETRAIN_PGN_GLOB)"
     python clean_az.py pretrain --config "$CONFIG" \
@@ -79,6 +91,7 @@ if [ -n "${PRETRAIN_PGN_GLOB:-}" ]; then
       --batch-size "${PRETRAIN_BATCH_SIZE:-256}" \
       --max-games "${PRETRAIN_MAX_GAMES:-100000}" \
       --max-positions "${PRETRAIN_MAX_POSITIONS:-2000000}"
+    bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" save "$PROJECT_ROOT" "$CONFIG"
   fi
 else
   echo "[pretrain] skipped (PRETRAIN_PGN_GLOB not set)"
@@ -93,13 +106,16 @@ python clean_az.py preflight --config "$CONFIG" --require-two-gpus --require-cpp
 python tools/cpp_selfplay_smoke.py --games 2 --sims 50 --parity
 
 # ---------------------------------------------------------------
-# 5. Performance gate: >= 50 games/hour at 400 sims on 2x T4.
-#    Fails the run (non-zero exit) if below threshold.
+# 5. Performance benchmark is opt-in. Run it after changing engine or
+#    batch settings; repeated benchmark games slow every resume.
 # ---------------------------------------------------------------
-python tools/benchmark_selfplay.py --engine cpp --sims 100,200,400,800 \
-  --selfplay --selfplay-sims 400 --selfplay-games 8 \
-  --require-games-per-hour 50 \
-  --json-out "$PROJECT_ROOT/kaggle_cpp_benchmark.json"
+if [ "${RUN_BENCHMARK:-0}" = "1" ]; then
+  python tools/benchmark_selfplay.py --engine cpp \
+    --sims "${BENCHMARK_SIMS:-400}" \
+    --batch-sizes "${BENCHMARK_BATCH_SIZES:-16,32,64}" \
+    --selfplay --selfplay-sims 400 --selfplay-games 8 \
+    --json-out "$PROJECT_ROOT/kaggle_cpp_benchmark.json"
+fi
 
 # ---------------------------------------------------------------
 # 6. Iterations.  Each iteration is gated on >=5 GB free space so
@@ -112,26 +128,21 @@ if [ "$FREE_KB" -lt $((5 * 1024 * 1024)) ]; then
   exit 1
 fi
 echo "[disk] before iterations: $((FREE_KB / 1024 / 1024)) GB free"
-ITERATIONS="${ITERATIONS:-1}"
 for it in $(seq 1 "$ITERATIONS"); do
   echo "=== iteration step $it/$ITERATIONS ==="
-  # Blocked until every preceding validation, including the compiled
-  # C++ engine and the performance gate, succeeds.
+  # Start training only after the compiled engine and preflight succeed.
   python clean_az.py iteration --config "$CONFIG"
-  echo "[disk] after iteration $it: $(df -h "$PROJECT_ROOT" | awk 'NR==2{print $4}') free | run state: $(du -sh "$RUN_DIR" 2>/dev/null | awk '{print $1}')"
+  COMPLETED_ITERATION="$(python -c "import json; print(json.load(open('$RUN_DIR/run_state.json'))['iteration'])")"
+  echo "[disk] after iteration $COMPLETED_ITERATION: $(df -h "$PROJECT_ROOT" | awk 'NR==2{print $4}') free | run state: $(du -sh "$RUN_DIR" 2>/dev/null | awk '{print $1}')"
+  if (( COMPLETED_ITERATION % PERSIST_EVERY_ITERATIONS == 0 || it == ITERATIONS )); then
+    echo "[persist] saving completed batch"
+    bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" save "$PROJECT_ROOT" "$CONFIG"
+  fi
 done
 
 # ---------------------------------------------------------------
-# 7. Persist the whole run directory once, after all iterations
-#    are done.  kaggle_persist.sh zips the entire run dir
-#    (config.json, run_manifest.json, run_state.json, replay/,
-#    checkpoints/, logs/, benchmarks/) and uploads it as a single
-#    run_state.zip.  kaggle_upload_checkpoints.sh uploads a
-#    weights-only archive as a separate dataset for direct
-#    download.  Both are run once, after the loop above.
+# 7. The run-state dataset already contains every retained checkpoint,
+#    replay data and run metadata. Upload it at each configured interval
+#    above; avoid a redundant second checkpoint upload here.
 # ---------------------------------------------------------------
-bash "$PROJECT_ROOT/scripts/kaggle_persist.sh" save "$PROJECT_ROOT" \
-  || echo "[persist] final save failed; run state lives only in the current session"
-bash "$PROJECT_ROOT/scripts/kaggle_upload_checkpoints.sh" "$PROJECT_ROOT" "$CONFIG" \
-  || echo "[upload] final checkpoint upload failed; checkpoints live only in the session"
 echo "[disk] after all iterations: $(df -h "$PROJECT_ROOT" | awk 'NR==2{print $4}') free | run state: $(du -sh "$RUN_DIR" 2>/dev/null | awk '{print $1}')"

@@ -190,6 +190,19 @@ def run_pretrain(config: RunConfig, args: argparse.Namespace) -> None:
         training_step=0,
         extra={"pretrained": True, "epochs": args.epochs, "positions": len(positions)},
     )
+    state_path = config.root / "run_state.json"
+    with state_path.open("r", encoding="utf-8") as handle:
+        run_state = json.load(handle)
+    run_state["pretraining"] = {
+        "completed": True,
+        "epochs": args.epochs,
+        "positions": len(positions),
+    }
+    temporary = state_path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(run_state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temporary, state_path)
     print(f"[PRETRAIN] Saved pretrained weights to {path}", flush=True)
 
 

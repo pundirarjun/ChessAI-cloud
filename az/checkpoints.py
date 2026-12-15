@@ -89,7 +89,6 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer | None,
     iteration: int,
     training_step: int,
-    scheduler: Any = None,
     scaler: Any = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
@@ -112,7 +111,6 @@ def save_checkpoint(
         "metadata": metadata,
         "model_state_dict": _unwrap(model).state_dict(),
         "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
-        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
         "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
         "rng_state": capture_rng_state(),
         "configuration": manifest.configuration,
@@ -143,7 +141,6 @@ def load_checkpoint(
     role: str,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
-    scheduler: Any = None,
     scaler: Any = None,
     iteration: int | None = None,
     restore_rng: bool = False,
@@ -167,8 +164,6 @@ def load_checkpoint(
         if payload.get("optimizer_state_dict") is None:
             raise RuntimeError(f"Checkpoint has no optimizer state: {path}")
         optimizer.load_state_dict(payload["optimizer_state_dict"])
-    if scheduler is not None and payload.get("scheduler_state_dict") is not None:
-        scheduler.load_state_dict(payload["scheduler_state_dict"])
     if scaler is not None and payload.get("scaler_state_dict") is not None:
         scaler.load_state_dict(payload["scaler_state_dict"])
     if restore_rng:
