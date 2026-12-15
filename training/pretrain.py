@@ -156,7 +156,9 @@ def run_pretrain(config: RunConfig, args: argparse.Namespace) -> None:
         total_loss = 0.0
         n_batches = 0
         for states, policy_idx, values in loader:
-            states = states.to(device, non_blocking=True)
+            # Encoded boards are stored compactly as uint8; convolutions need
+            # floating-point inputs (autocast handles the CUDA precision).
+            states = states.to(device=device, dtype=torch.float32, non_blocking=True)
             policy_idx = policy_idx.to(device)
             values = values.to(device)
             target_policy = torch.zeros(len(policy_idx), config.architecture.action_space_size, device=device)
