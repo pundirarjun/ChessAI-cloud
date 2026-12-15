@@ -50,7 +50,7 @@ class PGNPretrainDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         state = torch.from_numpy(self.positions[idx])
         policy_target = self.policy_targets[idx]
-        value_target = self.value_targets[idx]
+        value_target = torch.tensor(self.value_targets[idx], dtype=torch.float32)
         return state, policy_target, value_target
 
 
@@ -160,14 +160,14 @@ def run_pretrain(config: RunConfig, args: argparse.Namespace) -> None:
             # floating-point inputs (autocast handles the CUDA precision).
             states = states.to(device=device, dtype=torch.float32, non_blocking=True)
             policy_idx = policy_idx.to(device)
-            values = values.to(device)
+            values = values.to(device=device, dtype=torch.float32)
             target_policy = torch.zeros(len(policy_idx), config.architecture.action_space_size, device=device)
             target_policy.scatter_(1, policy_idx.unsqueeze(1), 1.0)
             optimizer.zero_grad()
             with torch.amp.autocast("cuda", enabled=config.training.mixed_precision and device.type == "cuda"):
                 policy_logits, value_pred = model(states)
                 total, policy_loss, value_loss = alpha_zero_loss(
-                    policy_logits, value_pred.squeeze(-1), target_policy, values
+                    policy_logits, value_pred, target_policy, values
                 )
             total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.training.gradient_clip_norm)
