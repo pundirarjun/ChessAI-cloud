@@ -36,6 +36,7 @@ class TrainingMetrics:
     value_loss: float
     total_loss: float
     gradient_norm: float
+    nonfinite_gradient_steps: int
     learning_rate: float
 
     def to_dict(self) -> dict:
@@ -162,7 +163,7 @@ def train_candidate(
     use_amp = context.device.type == "cuda" and config.mixed_precision
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     iterator: Iterator = iter(loader)
-    totals = torch.zeros(4, dtype=torch.float64, device=context.device)
+    totals = torch.zeros(6, dtype=torch.float64, device=context.device)
     epoch = 0
     for step in range(config.steps):
         try:
@@ -190,21 +191,30 @@ def train_candidate(
         )
         scaler.step(optimizer)
         scaler.update()
-        totals += torch.tensor(
-            [total.detach(), policy.detach(), value.detach(), gradient_norm.detach()],
-            dtype=torch.float64,
-            device=context.device,
+        finite_norm = torch.isfinite(gradient_norm)
+        totals += torch.stack(
+            (
+                total.detach().to(torch.float64),
+                policy.detach().to(torch.float64),
+                value.detach().to(torch.float64),
+                torch.where(finite_norm, gradient_norm, torch.zeros_like(gradient_norm)).to(torch.float64),
+                finite_norm.to(torch.float64),
+                (~finite_norm).to(torch.float64),
+            )
         )
     if context.world_size > 1:
         dist.all_reduce(totals, op=dist.ReduceOp.SUM)
         totals /= context.world_size
-    totals /= config.steps
+    gradient_norm = float((totals[3] / totals[4].clamp_min(1)).item())
+    nonfinite_gradient_steps = int(round(totals[5].item()))
+    totals[:3] /= config.steps
     metrics = TrainingMetrics(
         steps=config.steps,
         total_loss=float(totals[0].item()),
         policy_loss=float(totals[1].item()),
         value_loss=float(totals[2].item()),
-        gradient_norm=float(totals[3].item()),
+        gradient_norm=gradient_norm,
+        nonfinite_gradient_steps=nonfinite_gradient_steps,
         learning_rate=float(optimizer.param_groups[0]["lr"]),
     )
     return wrapped.module if isinstance(wrapped, DDP) else wrapped, optimizer, metrics, scaler
